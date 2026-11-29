@@ -20,7 +20,7 @@ The initial pilot focuses on home-based baking businesses, with future expansion
 
 [View Round 01 Proposal (PDF)](docs/submission_1/PaperPlanes_Proposal.pdf)
 
-**Submission Tag:** `submission_1`
+**Submission Tag:** `submission-1`
 
 ## Problem Statement
 
