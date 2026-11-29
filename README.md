@@ -1,5 +1,5 @@
 
-# Supplier-to-Label Allergen Change Verification System
+# A multi-agent Ingredient-to-Label Allergen Verification System for Baking Businesses
 
 ### Team Paper Planes | SparkX '26
 
