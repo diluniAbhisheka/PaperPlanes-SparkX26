@@ -1,0 +1,2 @@
+HoneyHive sample food images
+All 11 images are AI-generated using OpenAI image generation, cropped and converted to WebP. Illustrative only; not photographs of actual products, verified recipes, package labels or allergen evidence.
