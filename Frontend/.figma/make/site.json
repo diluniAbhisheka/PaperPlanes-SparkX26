@@ -1,0 +1,10 @@
+{
+  "description": "Helps Sri Lankan baking businesses check ingredient changes, identify allergen and cross-contact risks, and keep recipe and customer information up to date.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
