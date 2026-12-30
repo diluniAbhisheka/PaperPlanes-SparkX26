@@ -4404,3 +4404,21 @@ body:has(.flow-page) {
   display: grid;
   gap: 10px;
 }
+
+.confirmation-wrap {
+  display: grid;
+  gap: 6px;
+}
+.confirmation.confirmation-error {
+  border: 2px solid #c44522;
+  background: #fff4ee;
+  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.16);
+}
+.confirmation-inline-error {
+  margin: 0;
+  padding: 0 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #a93617;
+  line-height: 1.4;
+}

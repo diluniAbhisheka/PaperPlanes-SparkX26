@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import mimetypes
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -39,7 +41,10 @@ if str(BACKEND_DIR) not in sys.path:
 load_dotenv(BACKEND_DIR / ".env")
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_FALLBACK_GEMINI_MODEL = "gemini-2.5-flash-lite"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif"}
 ALLOWED_IMAGE_MIME_TYPES = {
@@ -60,6 +65,60 @@ SAFETY_NOTICE = (
 def get_active_gemini_model() -> str:
     """Return the active Gemini model configured for this repository."""
     return os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+
+
+def get_fallback_gemini_model() -> str:
+    """Return the fallback Gemini model configured for transient-error retries."""
+    return (
+        os.getenv("GEMINI_FALLBACK_MODEL", DEFAULT_FALLBACK_GEMINI_MODEL).strip()
+        or DEFAULT_FALLBACK_GEMINI_MODEL
+    )
+
+
+def get_gemini_models_to_try() -> list[str]:
+    """Return an ordered, deduplicated list of [primary, fallback] Gemini models."""
+    models: list[str] = []
+    for candidate in (get_active_gemini_model(), get_fallback_gemini_model()):
+        if candidate and candidate not in models:
+            models.append(candidate)
+    return models
+
+
+_TRANSIENT_LLM_TOKENS = (
+    "503",
+    "UNAVAILABLE",
+    "HIGH DEMAND",
+    "OVERLOADED",
+    "429",
+    "RESOURCE_EXHAUSTED",
+    "DEADLINE_EXCEEDED",
+    "TIMEOUT",
+)
+
+
+def is_transient_llm_error(exc: BaseException | str) -> bool:
+    """Return True if an exception or error text indicates a transient Gemini outage/quota/timeout."""
+    haystack = (
+        f"{type(exc).__name__} {exc}".upper()
+        if isinstance(exc, BaseException)
+        else str(exc).upper()
+    )
+    return any(token in haystack for token in _TRANSIENT_LLM_TOKENS)
+
+
+def friendly_error_message(exc: BaseException | str, *, action: str) -> tuple[int, str]:
+    """Map technical LLM/workflow errors to a plain-English baker-safe HTTP status and message."""
+    if is_transient_llm_error(exc):
+        return (
+            503,
+            f"Our {action} is temporarily busy right now. No safety result was generated—"
+            "please wait a few seconds and try again, or hold this order until it can be checked.",
+        )
+    return (
+        502,
+        f"We couldn't finish the {action} right now. No safety result was generated—"
+        "please try again in a moment, or review the ingredient label manually.",
+    )
 
 
 def get_gemini_api_key() -> str | None:
@@ -1348,7 +1407,56 @@ def build_assess_response(
 def _run_langgraph_workflow(case_payload: dict[str, Any]) -> dict[str, Any]:
     from workflow.graph import workflow
 
-    return workflow.invoke({"case": case_payload})
+    models = get_gemini_models_to_try()
+    original_model = os.environ.get("GEMINI_MODEL")
+    last_exc: Exception | None = None
+    last_state: dict[str, Any] | None = None
+
+    try:
+        for model_name in models:
+            os.environ["GEMINI_MODEL"] = model_name
+            for attempt in range(2):
+                try:
+                    state = workflow.invoke({"case": case_payload})
+                except Exception as exc:
+                    if not is_transient_llm_error(exc):
+                        raise
+                    last_exc = exc
+                    logger.warning(
+                        "Transient workflow error on model=%s attempt=%d/2: %s",
+                        model_name,
+                        attempt + 1,
+                        redact_secrets(str(exc)),
+                    )
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+
+                last_state = state
+                if state.get("workflow_status") != "FAILED":
+                    return state
+
+                errors_text = " | ".join(str(e) for e in (state.get("errors") or []))
+                if not is_transient_llm_error(errors_text):
+                    return state
+
+                logger.warning(
+                    "Transient agent error inside workflow on model=%s attempt=%d/2: %s",
+                    model_name,
+                    attempt + 1,
+                    redact_secrets(errors_text),
+                )
+                time.sleep(1.5 * (attempt + 1))
+    finally:
+        if original_model is None:
+            os.environ.pop("GEMINI_MODEL", None)
+        else:
+            os.environ["GEMINI_MODEL"] = original_model
+
+    if last_state is not None:
+        return last_state
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No Gemini models configured to execute workflow.")
 
 
 LABEL_EXTRACTION_SYSTEM_PROMPT = """
@@ -1375,15 +1483,6 @@ def _extract_label_with_gemini(image_bytes: bytes, mime_type: str) -> dict[str, 
     from langchain_core.messages import HumanMessage, SystemMessage
     from langchain_google_genai import ChatGoogleGenerativeAI
 
-    model_name = get_active_gemini_model()
-    llm = ChatGoogleGenerativeAI(
-        model=model_name,
-        temperature=0,
-        timeout=60,
-        max_retries=2,
-    )
-    structured_llm = llm.with_structured_output(ExtractedLabelModel)
-
     encoded = base64.b64encode(image_bytes).decode("ascii")
     data_url = f"data:{mime_type};base64,{encoded}"
 
@@ -1407,7 +1506,42 @@ def _extract_label_with_gemini(image_bytes: bytes, mime_type: str) -> dict[str, 
         ),
     ]
 
-    raw_result = structured_llm.invoke(messages)
+    raw_result = None
+    model_used = get_active_gemini_model()
+    last_exc: Exception | None = None
+
+    for model_name in get_gemini_models_to_try():
+        llm = ChatGoogleGenerativeAI(
+            model=model_name,
+            temperature=0,
+            timeout=60,
+            max_retries=2,
+        )
+        structured_llm = llm.with_structured_output(ExtractedLabelModel)
+
+        for attempt in range(2):
+            try:
+                raw_result = structured_llm.invoke(messages)
+                model_used = model_name
+                last_exc = None
+                break
+            except Exception as exc:
+                if not is_transient_llm_error(exc):
+                    raise
+                last_exc = exc
+                logger.warning(
+                    "Transient label extraction error on model=%s attempt=%d/2: %s",
+                    model_name,
+                    attempt + 1,
+                    redact_secrets(str(exc)),
+                )
+                time.sleep(1.5 * (attempt + 1))
+
+        if last_exc is None and raw_result is not None:
+            break
+
+    if last_exc is not None:
+        raise last_exc
     if raw_result is None:
         raise ValueError("Gemini returned no structured label extraction output.")
 
@@ -1450,7 +1584,7 @@ def _extract_label_with_gemini(image_bytes: bytes, mime_type: str) -> dict[str, 
         "precautionary_statements": precautionary,
         "missing_evidence": missing,
         "extraction_status": extraction_status,
-        "model_used": model_name,
+        "model_used": model_used,
         "review_status": "HUMAN_REVIEW_REQUIRED",
     }
 
@@ -1526,19 +1660,23 @@ async def assess_home_baker_case(payload: HomeBakerAssessRequest) -> JSONRespons
     try:
         state = await run_in_threadpool(_run_langgraph_workflow, case_payload)
     except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                f"Multi-agent workflow execution failed ({type(exc).__name__}): "
-                f"{redact_secrets(str(exc))}"
-            ),
-        ) from exc
+        logger.error(
+            "Multi-agent workflow execution failed (%s): %s",
+            type(exc).__name__,
+            redact_secrets(str(exc)),
+        )
+        status_code, detail = friendly_error_message(exc, action="allergen check")
+        raise HTTPException(status_code=status_code, detail=detail) from exc
 
     response_body = build_assess_response(state, case_payload, ctx)
 
-    # Surface workflow failures explicitly with HTTP 502 while preserving the full trace.
+    # Surface workflow failures explicitly with a plain-English detail while preserving agent_trace.
     if response_body["workflow_status"] != "COMPLETED":
-        return JSONResponse(status_code=502, content=response_body)
+        errors_text = " | ".join(str(e) for e in (state.get("errors") or []))
+        logger.error("Multi-agent workflow returned FAILED: %s", redact_secrets(errors_text))
+        status_code, detail = friendly_error_message(errors_text, action="allergen check")
+        response_body["detail"] = detail
+        return JSONResponse(status_code=status_code, content=response_body)
 
     return JSONResponse(status_code=200, content=response_body)
 
@@ -1590,13 +1728,13 @@ async def extract_label_from_image(file: UploadFile = File(...)) -> dict[str, An
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                f"Label extraction via Gemini failed ({type(exc).__name__}): "
-                f"{redact_secrets(str(exc))}"
-            ),
-        ) from exc
+        logger.error(
+            "Label extraction via Gemini failed (%s): %s",
+            type(exc).__name__,
+            redact_secrets(str(exc)),
+        )
+        status_code, detail = friendly_error_message(exc, action="label reader")
+        raise HTTPException(status_code=status_code, detail=detail) from exc
 
 
 if __name__ == "__main__":

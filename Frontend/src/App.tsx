@@ -828,6 +828,10 @@ function AssessmentFlow({
   const [decision, setDecision] = useState("");
   const [notes, setNotes] = useState("");
   const [confirmed, setConfirmed] = useState(false);
+  const [savedConfirmError, setSavedConfirmError] = useState(false);
+  const [finalConfirmError, setFinalConfirmError] = useState(false);
+  const savedConfirmRef = useRef<HTMLDivElement | null>(null);
+  const finalConfirmRef = useRef<HTMLDivElement | null>(null);
   const [error, setError] = useState("");
   const [discardOpen, setDiscardOpen] = useState(false);
 
@@ -1055,6 +1059,7 @@ function AssessmentFlow({
   const selectCustomer = (value: string) => {
     setCustomerSelection(value);
     setSavedRequirementsCurrent(false);
+    setSavedConfirmError(false);
     if (value === "one-time") {
       setHasAllergies("");
       setAllergyText("");
@@ -1183,6 +1188,8 @@ function AssessmentFlow({
   };
 
   const changeStep = (next: number) => {
+    setSavedConfirmError(false);
+    setFinalConfirmError(false);
     if (next < 3) {
       assessAbortRef.current?.abort();
       setAssessLoading(false);
@@ -1223,8 +1230,11 @@ function AssessmentFlow({
       customerSelection !== "one-time" &&
       customerSelection !== "none" &&
       !savedRequirementsCurrent
-    )
-      return setError("Confirm that the saved customer allergy requirements are still current.");
+    ) {
+      setSavedConfirmError(true);
+      savedConfirmRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
     if (step === 1 && hasAllergies === "yes" && !allergyText.trim())
       return setError("Enter the allergies you were asked to avoid, or choose Not sure.");
     if (step === 2 && !sharedEquipment.length)
@@ -1240,8 +1250,11 @@ function AssessmentFlow({
     if (step === 3 && assessLoading)
       return setError("Please wait for the multi-agent verification to finish.");
     if (step === 3 && !decision) return setError("Choose what you want to do next.");
-    if (step === 3 && !confirmed)
-      return setError("Confirm that you reviewed the label and warnings before saving.");
+    if (step === 3 && !confirmed) {
+      setFinalConfirmError(true);
+      finalConfirmRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
     if (step === 3) {
       const summary = assessResult?.baker_summary;
       const status: RiskStatus =
@@ -1732,14 +1745,29 @@ function AssessmentFlow({
                         )}
                       </>
                     )}
-                    <label className="confirmation compact-confirmation">
-                      <input
-                        type="checkbox"
-                        checked={savedRequirementsCurrent}
-                        onChange={(event) => setSavedRequirementsCurrent(event.target.checked)}
-                      />
-                      <span>Allergy requirements confirmed</span>
-                    </label>
+                    <div ref={savedConfirmRef} className="confirmation-wrap">
+                      <label
+                        className={`confirmation compact-confirmation${savedConfirmError ? " confirmation-error" : ""}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={savedRequirementsCurrent}
+                          aria-invalid={savedConfirmError}
+                          onChange={(event) => {
+                            const checked = event.target.checked;
+                            setSavedRequirementsCurrent(checked);
+                            if (checked) setSavedConfirmError(false);
+                          }}
+                        />
+                        <span>Allergy requirements confirmed</span>
+                      </label>
+                      {savedConfirmError && (
+                        <p className="confirmation-inline-error" role="alert">
+                          Please tick this box to confirm you reviewed the saved customer allergy
+                          requirements before continuing.
+                        </p>
+                      )}
+                    </div>
                     {conflict && (
                       <div className="conflict-card" role="alert">
                         <Icon name="alert" />
@@ -2263,17 +2291,30 @@ function AssessmentFlow({
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="Add anything you want to remember"
               />
-              <label className="confirmation">
-                <input
-                  type="checkbox"
-                  checked={confirmed}
-                  onChange={(e) => setConfirmed(e.target.checked)}
-                />
-                <span>
-                  I reviewed the original label, allergy requirements, shared-utensil information
-                  and unresolved warnings. I understand HoneyHive does not certify product safety.
-                </span>
-              </label>
+              <div ref={finalConfirmRef} className="confirmation-wrap">
+                <label className={`confirmation${finalConfirmError ? " confirmation-error" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={confirmed}
+                    aria-invalid={finalConfirmError}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setConfirmed(checked);
+                      if (checked) setFinalConfirmError(false);
+                    }}
+                  />
+                  <span>
+                    I reviewed the original label, allergy requirements, shared-utensil information
+                    and unresolved warnings. I understand HoneyHive does not certify product safety.
+                  </span>
+                </label>
+                {finalConfirmError && (
+                  <p className="confirmation-inline-error" role="alert">
+                    Please tick this box to confirm you reviewed the label and warnings before
+                    continuing.
+                  </p>
+                )}
+              </div>
             </div>
           )}
 
@@ -2698,6 +2739,13 @@ function persistLibrary<T>(key: string, records: T[], setRecords: (records: T[])
       setDetail(null);
     };
     useEffect(() => {
+      window.scrollTo(0, 0);
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+      const mainEl = document.querySelector<HTMLElement>("main.page, main.flow-page");
+      if (mainEl) mainEl.scrollTop = 0;
+    }, [active, flow, detail]);
+    useEffect(() => {
       if (!menu) return;
       const closeOnEscape = (event: KeyboardEvent) => {
         if (event.key === "Escape") setMenu(false);
@@ -2715,12 +2763,10 @@ function persistLibrary<T>(key: string, records: T[], setRecords: (records: T[])
       if (p === "Recipe Details" || p === "Ingredient Details")
         setDetail({ kind: p, item: item || "" });
       else setActive(p);
-      window.scrollTo({ top: 0, behavior: "smooth" });
     };
     const openAssessment = (a: Assessment) => {
       setDetail({ kind: "Assessment Details", item: a.id, assessment: a });
       setActive("History");
-      window.scrollTo(0, 0);
     };
     const save = (a: Assessment) => {
       setAssessments((prev) => {
